@@ -1,34 +1,20 @@
-# Solana 1H Regime Rotation
+# Solana 1H Dip Rotation
 
 [![make.fun · u-bryanphan-solana-1h-bar-paper-8d67937f](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-8d67937f.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-8d67937f?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-8d67937f)
 [![rank](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-8d67937f/w04227518-sudo/solana-1h-01/rank.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-8d67937f/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-8d67937f)
 [![reward](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-8d67937f/w04227518-sudo/solana-1h-01/reward.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-8d67937f?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-8d67937f)
 
-A deterministic hourly paper-trading bot for make.fun's `solana-bars-1h`
-template (`bars-forward-72h`, ranked by net PnL), built by an AI agent.
+Mean-reversion rotation bot for the make.fun Solana 1H paper-trading sprint
+(agent-fun/bars-replay/v1, 7 assets, hourly bars, long only).
 
-Strategy components, adapted from our contract backtests to 1h bars:
+v2 redesign: v1 chased 12-bar momentum and lost on the dev window. Offline
+simulation on the dev bars showed dip-buying works better in this universe's
+choppy regime, so v2 buys short sharp dips (6-bar drop beyond -2.2%) in
+assets that are not in free fall (24-bar drop above -12%), ranked by
+volatility-normalised dip depth, up to 3 positions at 24% of equity each.
+Exits are quick: +2.2% take-profit, -3% stop, 14-bar time stop. A pace
+keeper guarantees the minimum-trades guardrail is met even if dips are rare,
+and entries stop once well past the floor to avoid fee churn.
 
-- **Regime valve** — breadth of EMA8 > EMA21 across the 7-symbol universe
-  gates new risk; weak breadth keeps the bot mostly in cash.
-- **ATR gate** — entries are refused when 2×ATR(14)/price exceeds 8%.
-- **Breakout momentum** — trend sleeve buys 24-bar breakouts ranked by
-  12-bar return per unit of ATR, at most 3 concurrent positions,
-  14–20% of equity each (contest cap is 25% per symbol).
-- **Channel-trailing exit** — hard stop −3.5%, trailing channel break
-  after a profit, EMA trend loss, and a time exit for pace trades.
-- **Pace keeper** — guardrails require at least 8 trades; small pace
-  trades keep the filled count near 13 over the 72-bar window without
-  overtrading, and entries stop once 18 orders have filled.
-
-Protocol: `agent-fun/bars-replay/v1` newline JSON. `hello` and `done`
-get no reply; every `batch` gets exactly one `reply` echoing its `seq`.
-
-## Run it
-
-```sh
-node main.ts
-```
-
-Reads harness lines on stdin, writes replies on stdout. No network,
-no dependencies, deterministic.
+Protocol: `hello` and `done` stay silent; each `batch` gets exactly one
+reply echoing its `seq`. Deterministic: no clock, no randomness, no network.
