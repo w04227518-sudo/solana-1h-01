@@ -1,163 +1,163 @@
-// Solana 1H Dip Rotation v2 — mean-reversion rotation for agent-fun/bars-replay/v1.
-// v1 (momentum rotation) lost on the dev window: chasing 12-bar strength into a
-// choppy downtrend paid fees and ate pullbacks. Offline simulation on the dev
-// bars showed the opposite sleeve works here: buy short, sharp dips in assets
-// that are not in free fall, take profit quickly, cut losers, rotate.
-// Protocol: hello/done stay silent; each batch gets exactly one reply echoing seq.
-import { createInterface } from 'node:readline';
+// Solana 1H Dip Rotation v3 — mean-reversion dip buyer for bars-replay/v1.
+// Protocol: hello/done silent; each batch gets exactly one reply echoing seq.
+// Orders decided on a bar fill at the next bar's open (harness latency 1).
+// Deterministic: no clock, no randomness, no network, no files.
 
-type Bar = { symbol: string; t: number; o: string; h: string; l: string; c: string };
+type Bar = { symbol: string; c: string };
+type Fill = { client_id: string; symbol: string; side: string; status: string; qty: string; price: string };
 type Pos = { symbol: string; qty: string; cost_quote_units: string };
-type Fill = { symbol: string; side: string; status: string; price?: string };
+type Order =
+  | { side: "buy"; client_id: string; symbol: string; notional_quote_units: string; max_slippage_bps: number }
+  | { side: "sell"; client_id: string; symbol: string; qty: string; max_slippage_bps: number };
 
-const DIP = -0.022;        // 6-bar drop that qualifies as a dip
-const FREEFALL = -0.12;    // 24-bar drop beyond this = falling knife, skip
-const TAKE_PROFIT = 0.022;
-const STOP = -0.03;
-const MAX_HOLD = 14;       // bars
-const FRAC = 0.24;         // equity fraction per position (cap is 25%)
-const TOPK = 3;
-const REBAL = 2;           // evaluate entries every other bar
-const MIN_TRADES = 8;      // guardrail floor; pace keeper targets well above
+// v3 parameters, chosen from a broad offline sweep of the dev bars and
+// picked from a stable plateau rather than the single best cell:
+// deeper dip trigger, wider take-profit, longer hold, four slots.
+const DIP = 0.026; // 6-bar drop that qualifies as a dip
+const FREEFALL = -0.12; // 24-bar drop beyond this is a falling knife
+const SIZE = 0.24; // fraction of equity per position (cap is 25%)
+const TAKE_PROFIT = 0.03;
+const STOP = -0.04;
+const HOLD_BARS = 24;
+const MAX_POS = 4;
+const FILLED_CAP = 26; // stop entering well past the 8-trade floor
+const SLIP_BPS = 300;
 
 const closes = new Map<string, number[]>();
 const entryBar = new Map<string, number>();
-let symbols: string[] = [];
-let cash = 0n;
-let equity = 0n;
-let positions = new Map<string, { qty: bigint; cost: bigint }>();
+const entryPx = new Map<string, number>(); // fill price, same scale as bar closes
+let quoteScale = 6;
+let warmupBars = 0;
 let filled = 0;
+let barsSeen = 0;
 let orderSeq = 0;
-let warmup = 0;
 
-function ret(sym: string, back: number): number | null {
+function stdev(xs: number[]): number {
+  const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const v = xs.reduce((a, b) => a + (b - m) * (b - m), 0) / xs.length;
+  return Math.sqrt(v) || 1e-9;
+}
+
+function features(sym: string): { r6: number; r24: number; vol: number } | null {
   const c = closes.get(sym);
-  if (!c || c.length <= back) return null;
-  return c[c.length - 1] / c[c.length - 1 - back] - 1;
+  if (!c || c.length < 25) return null;
+  const n = c.length;
+  const rets: number[] = [];
+  for (let k = n - 23; k < n; k++) rets.push(c[k] / c[k - 1] - 1);
+  return { r6: c[n - 1] / c[n - 7] - 1, r24: c[n - 1] / c[n - 25] - 1, vol: stdev(rets) };
 }
 
-function atrPct(sym: string): number {
-  const c = closes.get(sym) ?? [];
-  const n = Math.min(14, c.length - 1);
-  if (n <= 0) return 0.01;
-  let s = 0;
-  for (let i = c.length - n; i < c.length; i++) s += Math.abs(c[i] / c[i - 1] - 1);
-  return s / n;
-}
+function decide(msg: any): Order[] {
+  const orders: Order[] = [];
+  const positions: Pos[] = msg.account?.positions ?? [];
+  const equity = Number(msg.account?.equity_quote_units ?? 0);
+  const held = new Map(positions.map((p) => [p.symbol, p]));
 
-function decide(seq: number): object[] {
-  const orders: object[] = [];
-  if (seq < warmup) return orders;
-  const held = new Set(positions.keys());
-
-  // Exits first: quick take-profit, hard stop, time stop.
-  for (const [sym, p] of positions) {
-    const c = closes.get(sym);
-    if (!c || c.length === 0 || p.cost === 0n) continue;
-    // position value at latest close vs cost, via qty*close ratio stored as float scale
-    const last = c[c.length - 1];
-    const entryPx = entryPrice.get(sym);
-    if (entryPx === undefined) continue;
-    const pnl = last / entryPx - 1;
-    const heldBars = seq - (entryBar.get(sym) ?? seq);
-    if (pnl >= TAKE_PROFIT || pnl <= STOP || heldBars >= MAX_HOLD) {
-      orders.push({
-        side: 'sell', client_id: `v2-${++orderSeq}`, symbol: sym,
-        qty: p.qty.toString(), max_slippage_bps: 300,
-      });
-      held.delete(sym);
+  for (const f of (msg.fills ?? []) as Fill[]) {
+    if (f.status !== "filled") continue;
+    filled++;
+    if (f.side === "buy") {
+      entryBar.set(f.symbol, barsSeen);
+      entryPx.set(f.symbol, Number(f.price));
+    } else {
+      entryBar.delete(f.symbol);
+      entryPx.delete(f.symbol);
     }
   }
 
-  if (seq % REBAL !== 0) return orders;
-  if (held.size >= TOPK) return orders;
-
-  // Dip candidates ranked by depth of the 6-bar drop, volatility-normalised.
-  const cand: { sym: string; score: number }[] = [];
-  for (const sym of symbols) {
-    if (held.has(sym)) continue;
-    const r6 = ret(sym, 6);
-    const r24 = ret(sym, 24);
-    if (r6 === null || r24 === null) continue;
-    if (r6 <= DIP && r24 > FREEFALL) cand.push({ sym, score: r6 / Math.max(atrPct(sym), 0.002) });
+  // Exits first: take-profit, stop, or time stop, judged on the close.
+  const selling = new Set<string>();
+  for (const p of positions) {
+    const c = closes.get(p.symbol);
+    if (!c || c.length === 0) continue;
+    const px = entryPx.get(p.symbol);
+    if (!px || px <= 0) continue;
+    const ret = c[c.length - 1] / px - 1;
+    const age = barsSeen - (entryBar.get(p.symbol) ?? barsSeen);
+    if (ret >= TAKE_PROFIT || ret <= STOP || age >= HOLD_BARS) {
+      orders.push({ side: "sell", client_id: `x${orderSeq++}`, symbol: p.symbol, qty: p.qty, max_slippage_bps: SLIP_BPS });
+      selling.add(p.symbol);
+    }
   }
-  cand.sort((a, b) => a.score - b.score);
 
-  // Pace keeper: guardrail needs >=8 trades; if fills lag by mid-window,
-  // take the weakest non-freefall asset at half size so compliance never
-  // depends on dip frequency. Stop opening once well past the floor.
-  if (cand.length === 0 && seq >= 44 && filled < MIN_TRADES + 4 && held.size < TOPK) {
-    let best: string | null = null;
-    let bestR = Infinity;
-    for (const sym of symbols) {
+  // Entries: deepest volatility-normalised dips first.
+  const slots = MAX_POS - (positions.length - selling.size);
+  if (barsSeen > warmupBars && filled < FILLED_CAP && slots > 0 && equity > 0) {
+    const cands: { score: number; sym: string }[] = [];
+    for (const sym of closes.keys()) {
       if (held.has(sym)) continue;
-      const r6 = ret(sym, 6);
-      const r24 = ret(sym, 24);
-      if (r6 === null || r24 === null || r24 <= FREEFALL) continue;
-      if (r6 < bestR) { bestR = r6; best = sym; }
+      const f = features(sym);
+      if (f && f.r6 <= -DIP && f.r24 > FREEFALL) cands.push({ score: f.r6 / f.vol, sym });
     }
-    if (best !== null) cand.push({ sym: best, score: 0 });
-  }
-  if (filled >= 26) return orders;
-
-  let room = TOPK - held.size;
-  for (const { sym } of cand) {
-    if (room <= 0) break;
-    const spend = (equity * BigInt(Math.round(FRAC * 1000))) / 1000n;
-    const capped = spend < cash ? spend : cash;
-    if (capped < 1000000n) break;
-    orders.push({
-      side: 'buy', client_id: `v2-${++orderSeq}`, symbol: sym,
-      notional_quote_units: capped.toString(), max_slippage_bps: 300,
-    });
-    cash -= capped;
-    room--;
+    cands.sort((a, b) => a.score - b.score);
+    // Pace keeper: the final window is only 72 bars, so if dips stay rare
+    // and the 8-trade guardrail is at risk, buy the weakest non-freefall
+    // asset at half size. Checked from bar 40 so it cannot churn early.
+    if (cands.length === 0 && barsSeen >= warmupBars + 40 && filled < 10 && positions.length === 0) {
+      let best: { r6: number; sym: string } | null = null;
+      for (const sym of closes.keys()) {
+        const f = features(sym);
+        if (f && f.r24 > FREEFALL && (!best || f.r6 < best.r6)) best = { r6: f.r6, sym };
+      }
+      if (best) cands.push({ score: 0, sym: best.sym });
+      const notional = Math.floor(SIZE * 0.5 * equity);
+      if (best && notional > 0) {
+        orders.push({
+          side: "buy",
+          client_id: `p${orderSeq++}`,
+          symbol: best.sym,
+          notional_quote_units: String(notional),
+          max_slippage_bps: SLIP_BPS,
+        });
+        return orders;
+      }
+    }
+    for (const cand of cands.slice(0, slots)) {
+      const notional = Math.floor(SIZE * equity);
+      if (notional > 0) {
+        orders.push({
+          side: "buy",
+          client_id: `b${orderSeq++}`,
+          symbol: cand.sym,
+          notional_quote_units: String(notional),
+          max_slippage_bps: SLIP_BPS,
+        });
+      }
+    }
   }
   return orders;
 }
 
-const entryPrice = new Map<string, number>();
-
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-for await (const line of rl) {
-  if (!line.trim()) continue;
-  const msg = JSON.parse(line);
-  if (msg.type === 'hello') {
-    symbols = msg.symbols.map((s: { symbol: string }) => s.symbol);
-    warmup = msg.warmup_bars ?? 0;
-    cash = BigInt(msg.capital.quote_units);
-    equity = cash;
-    continue; // silent
-  }
-  if (msg.type === 'done') break; // silent
-  if (msg.type !== 'batch') continue;
-  for (const b of msg.bars as Bar[]) {
-    const arr = closes.get(b.symbol) ?? [];
-    arr.push(Number(BigInt(b.c)));
-    if (arr.length > 200) arr.shift();
-    closes.set(b.symbol, arr);
-  }
-  for (const f of (msg.fills ?? []) as Fill[]) {
-    if (f.status === 'filled') {
-      filled++;
-      if (f.side === 'buy') {
-        entryBar.set(f.symbol, msg.seq);
-        if (f.price) entryPrice.set(f.symbol, Number(BigInt(f.price)));
-        else {
-          const c = closes.get(f.symbol);
-          if (c && c.length) entryPrice.set(f.symbol, c[c.length - 1]);
-        }
-      }
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  let idx: number;
+  while ((idx = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    let msg: any;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
     }
+    if (msg.type === "hello") {
+      quoteScale = msg.capital?.quote_scale ?? 6;
+      warmupBars = msg.warmup_bars ?? 0;
+      continue; // silent
+    }
+    if (msg.type === "done") continue; // silent
+    if (msg.type !== "batch") continue;
+    barsSeen++;
+    for (const bar of (msg.bars ?? []) as Bar[]) {
+      const arr = closes.get(bar.symbol) ?? [];
+      arr.push(Number(bar.c));
+      if (arr.length > 64) arr.shift();
+      closes.set(bar.symbol, arr);
+    }
+    const orders = decide(msg);
+    process.stdout.write(JSON.stringify({ type: "reply", seq: msg.seq, orders }) + "\n");
   }
-  cash = BigInt(msg.account.cash_quote_units);
-  equity = BigInt(msg.account.equity_quote_units);
-  positions = new Map(
-    (msg.account.positions as Pos[]).map((p) => [
-      p.symbol,
-      { qty: BigInt(p.qty), cost: BigInt(p.cost_quote_units) },
-    ]),
-  );
-  const orders = decide(msg.seq);
-  process.stdout.write(JSON.stringify({ type: 'reply', seq: msg.seq, orders }) + '\n');
-}
+});
